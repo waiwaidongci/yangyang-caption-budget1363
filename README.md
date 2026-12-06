@@ -6,18 +6,22 @@
 
 ```text
 ├── backend/                   构建 FastAPI 服务和后台计算进程
-│   ├── migrations/            PostgreSQL 建表脚本，定义用户、数据集、计算任务和审核记录
+│   ├── migrations/            PostgreSQL 建表脚本：用户、数据集、任务、审核、退修单与档期
 │   ├── scripts/               装载演示账号和样本数据
-│   │   └── seed_demo.py       创建演示用户并导入本项目的样本批次
+│   │   ├── seed_demo.py       创建演示用户并导入样本批次与退修单
+│   │   └── schedule_demo.py   打印演示退修批次的选片结果
+│   ├── tests/                 排班估计与选片的回归测试
 │   ├── src/                   API 和后台任务共用的 Python 源码
 │   │   ├── app.py             FastAPI 应用入口，挂载路由和中间件
 │   │   ├── worker.py          后台进程入口，领取并执行队列中的计算任务
-│   │   ├── domain/            字幕质检字段预算的输入约束、算法和样本生成逻辑
+│   │   ├── domain/            字幕质检字段预算与压片排班的领域逻辑
 │   │   │   ├── contract.py    定义观测字段、取值范围和计算参数
 │   │   │   ├── algorithm.py   实现互信息与冗余约束
+│   │   │   ├── survival.py    Kaplan-Meier 截尾工时估计与条件概率
+│   │   │   ├── scheduling.py  单档期选片与期望代价比较
 │   │   │   └── fixture.py     生成演示用的合成观测数据
 │   │   ├── models/            读写 PostgreSQL 中的用户、数据集、任务和审计记录
-│   │   ├── routes/            提供登录、数据集导入、任务查询和结果审核接口
+│   │   ├── routes/            登录、数据集导入、任务、审核与排班接口
 │   │   ├── schemas/           校验数据集和计算任务的请求字段
 │   │   └── services/          处理数据导入、执行计算，并导出审核通过的结果
 │   ├── Dockerfile             构建 API 和后台进程共用的镜像
@@ -64,6 +68,17 @@ curl --fail http://127.0.0.1:18232/api/auth/login \
 ```
 
 后续请求需提供 `Authorization: Bearer <access_token>`。读接口使用 `limit`、`offset` 分页。数据名称在同一工程内唯一，重复上传相同内容返回同一批次 ID。
+
+## 压片档排班
+
+机房只剩一个压片档时，用历次退修单估计在修甲片能否在开机前交稿，给出该排甲片还是乙片的选择及代价。
+
+- `POST /api/scheduling/rework-orders` 导入退修单：`order_no`、`label`、`opened_at`、可选 `completed_at` 与 `actual_hours`。未完单不填 `completed_at`。
+- `POST /api/scheduling/rework-orders/{order_no}/completion` 登记完工。晚到的完工按 `actual_hours`（缺省为 `completed_at - opened_at`）重估，并返回重估前后的完工事件数与中位时长。
+- `POST /api/scheduling/plan` 以 `slot_start`、可选 `as_of`、`reel_a`、`reel_b` 与 `costs` 计算选片。甲片已等时长由 `opened_at` 与 `as_of` 得出，预测为条件概率 `P(T<=已等+距开机 | T>已等)`；结果写明选择、概率及区间、两片代价与 `reason`。
+- `POST /api/scheduling/confirm` 由审核员确认档期。`slot_bookings` 以档期为主键，同一档期并发确认只有一个成功，另一请求返回 `409 slot_taken` 并带出已确认的片名。已确认的档期再复算也只照排。
+
+概率来自 Kaplan-Meier：已交单按实际工时计为事件，未完单按 `as_of` 已观察时长计为截尾，两者都留在风险集。甲片自身在开机前仍是截尾记录，预测用 `S(已等+距开机)/S(已等)` 的条件比，只取已等之后的事件，不会用甲片自己的观察来预测它自己。`backend/tests/test_scheduling.py` 覆盖手算例、条件概率、晚到重估与并发约束；`python -m scripts.schedule_demo` 打印演示批次的排班结果。
 
 ## 观测与算法
 
